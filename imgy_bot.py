@@ -8,8 +8,11 @@ import math
 import os
 import random
 import re
+import secrets
+import sqlite3
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from html import escape
 from pathlib import Path
@@ -45,6 +48,11 @@ BAR_WIDTH = 12
 QUEUE_CODES = ("PENDING", "STARTING", "JOINING_QUEUE", "QUEUED")
 
 PROXY_FILE = Path(__file__).resolve().parent / "proxies.txt"
+# Render persistent disk is mounted at /var/data. Locally, keep the database beside the bot.
+DATA_DIR = Path("/var/data") if Path("/var/data").exists() else Path(__file__).resolve().parent
+DB_PATH = Path(os.getenv("IMGY_DB_PATH", str(DATA_DIR / "imgy.sqlite3")))
+INVITE_MAX_USES = 10
+INVITE_VALID_DAYS = 7
 PROXY_KWARG = "proxy" if "proxy" in inspect.signature(httpx.Client.__init__).parameters else "proxies"
 QUOTA_COOLDOWN = 3600
 QUOTA_MARGIN = 30
@@ -128,7 +136,8 @@ HELP_TEXT = (
     "/spoiler on|off — send images as spoilers\n\n"
     "<b>Panels</b>\n"
     "/panel — main control panel\n"
-    "/proxy — IP rotation panel\n\n"
+    "/admin — administrator panel (admin only)\n"
+    "/proxy — IP rotation panel (admin only)\n\n"
     "<b>Info</b>\n"
     "/show — current settings\n"
     "/history — recent prompts\n"
@@ -139,7 +148,6 @@ HELP_TEXT = (
 
 COMMAND_MENU = [
     ("panel", "Open the control panel"),
-    ("proxy", "IP rotation panel"),
     ("again", "Repeat the last prompt"),
     ("random", "Generate from a random prompt"),
     ("cancel", "Cancel running jobs"),
@@ -151,6 +159,15 @@ COMMAND_MENU = [
     ("history", "Recent prompts"),
     ("stats", "Session statistics"),
     ("help", "All commands"),
+    ("reset", "Restore default settings"),
+    ("swap", "Swap image width and height"),
+    ("steps", "Set inference steps"),
+    ("cfg", "Set guidance scale"),
+    ("seed", "Set or randomize seed"),
+    ("neg", "Set negative prompt"),
+    ("tag", "Toggle custom tags"),
+    ("lora1", "Configure LoRA slot 1"),
+    ("lora2", "Configure LoRA slot 2"),
 ]
 
 QUEUED_TEXT = "⏳ <b>Queued</b>\nWaiting for the previous job to finish…"
@@ -632,16 +649,26 @@ def settings_keyboard():
     return markup
 
 
-def panel_keyboard():
+def panel_keyboard(is_admin=False):
     markup = types.InlineKeyboardMarkup()
     markup.row(button("🎲 Random", "panel:random"), button("🔁 Again", "gen:again"))
     markup.row(button("📐 Size", "menu:size"), button("🏷 Tags", "menu:tags"))
     markup.row(button("⚙️ Settings", "menu:main"), button("🕘 History", "panel:history"))
-    markup.row(button("🌐 Proxy", "panel:proxy"), button("📊 Stats", "panel:stats"))
+    if is_admin:
+        markup.row(button("🌐 Proxy", "panel:proxy"), button("📊 Stats", "panel:stats"))
+        markup.row(button("🛠 Admin panel", "admin:open"))
+    else:
+        markup.row(button("📊 Stats", "panel:stats"))
     markup.row(button("🛑 Cancel all", "panel:cancel"))
-    if BOT_USERNAME:
-        share_url = f"https://t.me/{BOT_USERNAME}?start=shared"
-        markup.row(types.InlineKeyboardButton("📤 Share bot", url=share_url))
+    return markup
+
+
+def admin_keyboard():
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(button("🔗 Create invite link", "admin:invite"))
+    markup.row(button("👥 Users", "admin:users"), button("📊 Bot stats", "admin:stats"))
+    markup.row(button("🚫 Revoke latest link", "admin:revoke"))
+    markup.row(button("⬅️ User panel", "panel:open"))
     return markup
 
 
@@ -688,6 +715,116 @@ def tags_keyboard():
 # ----------- < Access Control > ---------
 
 
+def db_connect():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(DB_PATH, timeout=20)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+@contextmanager
+def db_session():
+    conn = db_connect()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_access_db():
+    with db_session() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
+            joined_at REAL NOT NULL, invited_by INTEGER
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS invites (
+            token TEXT PRIMARY KEY, created_at REAL NOT NULL, created_by INTEGER NOT NULL,
+            max_uses INTEGER NOT NULL, used_count INTEGER NOT NULL DEFAULT 0,
+            expires_at REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+        )""")
+
+
+def user_is_allowed(user_id):
+    if user_id == ADMIN_ID:
+        return True
+    with db_session() as conn:
+        return conn.execute("SELECT 1 FROM users WHERE user_id=?", (user_id,)).fetchone() is not None
+
+
+def redeem_invite(token, user):
+    if not token or len(token) > 80:
+        return False
+    now = time.time()
+    with db_session() as conn:
+        invite = conn.execute(
+            "SELECT * FROM invites WHERE token=? AND revoked=0 AND expires_at>? AND used_count<max_uses",
+            (token, now),
+        ).fetchone()
+        if invite is None:
+            return False
+        conn.execute(
+            "INSERT OR IGNORE INTO users(user_id, username, first_name, joined_at, invited_by) VALUES(?,?,?,?,?)",
+            (user.id, user.username or "", user.first_name or "", now, invite["created_by"]),
+        )
+        # Count each Telegram account only once; repeated /start does not consume another use.
+        exists_before = conn.execute("SELECT 1 FROM users WHERE user_id=?", (user.id,)).fetchone()
+        # INSERT OR IGNORE has already happened, so check whether this account was newly recorded
+        # using its joined_at value from this exact redemption.
+        row = conn.execute("SELECT joined_at FROM users WHERE user_id=?", (user.id,)).fetchone()
+        if row and abs(row["joined_at"] - now) < 0.01:
+            conn.execute("UPDATE invites SET used_count=used_count+1 WHERE token=?", (token,))
+        return True
+
+
+def create_invite():
+    token = secrets.token_urlsafe(9)
+    now = time.time()
+    with db_session() as conn:
+        conn.execute(
+            "INSERT INTO invites(token,created_at,created_by,max_uses,used_count,expires_at,revoked) VALUES(?,?,?,?,?,?,0)",
+            (token, now, ADMIN_ID, INVITE_MAX_USES, 0, now + INVITE_VALID_DAYS * 86400),
+        )
+    return token
+
+
+def revoke_latest_invite():
+    with db_session() as conn:
+        row = conn.execute("SELECT token FROM invites WHERE revoked=0 ORDER BY created_at DESC LIMIT 1").fetchone()
+        if not row:
+            return False
+        conn.execute("UPDATE invites SET revoked=1 WHERE token=?", (row["token"],))
+        return True
+
+
+def admin_users_text():
+    with db_session() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        rows = conn.execute("SELECT user_id,username,first_name,joined_at FROM users ORDER BY joined_at DESC LIMIT 20").fetchall()
+    lines = [f"<b>👥 Authorized users: {total}</b>", ""]
+    for row in rows:
+        label = ("@" + row["username"]) if row["username"] else row["first_name"] or "Telegram user"
+        lines.append(f"• <code>{row['user_id']}</code> — {esc(label)}")
+    if not rows:
+        lines.append("No users have joined through an invite yet.")
+    return "\n".join(lines)
+
+
+def admin_stats_text():
+    with db_session() as conn:
+        users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        active_invites = conn.execute("SELECT COUNT(*) FROM invites WHERE revoked=0 AND expires_at>? AND used_count<max_uses", (time.time(),)).fetchone()[0]
+        total_invites = conn.execute("SELECT COUNT(*) FROM invites").fetchone()[0]
+    return ("<b>🛠 IMGY Admin Statistics</b>\n"
+            f"👥 Authorized users: <code>{users}</code>\n"
+            f"🔗 Active invite links: <code>{active_invites}</code>\n"
+            f"🧾 Total links created: <code>{total_invites}</code>\n"
+            f"🖼 Images in this process: <code>{state.images_made}</code>")
+
+
 class UserStateMiddleware(BaseMiddleware):
     """Give every Telegram user their own settings, history and active-job list."""
 
@@ -698,6 +835,22 @@ class UserStateMiddleware(BaseMiddleware):
         user = getattr(message, "from_user", None)
         if user is None:
             return
+        is_message = hasattr(message, "text") or hasattr(message, "content_type")
+        if not user_is_allowed(user.id):
+            # Let /start reach the invite validator; all other messages/callbacks are blocked.
+            if is_message and (getattr(message, "text", "") or "").split(maxsplit=1)[0].split("@")[0] == "/start":
+                return
+            if hasattr(message, "data"):
+                try:
+                    await bot.answer_callback_query(message.id, "Access requires an invite link.", show_alert=True)
+                except Exception:
+                    pass
+            else:
+                try:
+                    await bot.send_message(message.chat.id, "🔒 <b>Private access</b>\nThis bot is invite-only. Ask the administrator for a valid invitation link.")
+                except Exception:
+                    pass
+            return CancelUpdate()
         user_state = _user_states.setdefault(user.id, State())
         data["_imgy_state_token"] = _current_user_state.set(user_state)
 
@@ -1117,9 +1270,33 @@ def cancel_jobs(job_id=None):
 # ----------- < General Commands > ---------
 
 
-@bot.message_handler(commands=["start", "panel", "menu"])
+@bot.message_handler(commands=["start"])
+async def cmd_start(message):
+    user = message.from_user
+    if user is None:
+        return
+    if user.id != ADMIN_ID and not user_is_allowed(user.id):
+        parts = (message.text or "").split(maxsplit=1)
+        invite_token = parts[1].strip() if len(parts) > 1 else ""
+        if not redeem_invite(invite_token, user):
+            await reply(message, "🔒 <b>Private access</b>\nYou need a valid invitation link from the bot administrator to use IMGY.")
+            return
+        await reply(message, "✅ Your invitation was accepted. Welcome to IMGY!")
+    await reply(message, panel_text(), panel_keyboard(is_admin=(user.id == ADMIN_ID)))
+
+
+@bot.message_handler(commands=["panel", "menu"])
 async def cmd_panel(message):
-    await reply(message, panel_text(), panel_keyboard())
+    is_admin = bool(message.from_user and message.from_user.id == ADMIN_ID)
+    await reply(message, panel_text(), panel_keyboard(is_admin=is_admin))
+
+
+@bot.message_handler(commands=["admin"])
+async def cmd_admin(message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        await reply(message, "🔒 Admin only.")
+        return
+    await reply(message, "<b>🛠 IMGY Admin Panel</b>\nManage invitations and authorized users.", admin_keyboard())
 
 
 @bot.message_handler(commands=["help"])
@@ -1459,6 +1636,9 @@ async def handle_setting_callback(call, value):
         settings.batch += 1
     elif value == "batch-":
         settings.batch -= 1
+    elif value == "noop":
+        await bot.answer_callback_query(call.id, f"Current batch: {settings.batch}")
+        return
     settings.normalize()
     await bot.answer_callback_query(call.id)
     await refresh_text(call, settings_text(), settings_keyboard())
@@ -1495,7 +1675,7 @@ async def handle_panel_callback(call, value):
     chat_id = call.message.chat.id
     if value == "open":
         await bot.answer_callback_query(call.id)
-        await refresh_text(call, panel_text(), panel_keyboard())
+        await refresh_text(call, panel_text(), panel_keyboard(is_admin=bool(call.from_user and call.from_user.id == ADMIN_ID)))
     elif value == "random":
         prompt = random_prompt()
         await bot.answer_callback_query(call.id, "Rolling the dice…")
@@ -1520,6 +1700,39 @@ async def handle_panel_callback(call, value):
             return
         await bot.answer_callback_query(call.id)
         await refresh_text(call, proxy_text(), proxy_keyboard())
+
+
+async def handle_admin_callback(call, value):
+    if not call.from_user or call.from_user.id != ADMIN_ID:
+        await bot.answer_callback_query(call.id, "Admin only", show_alert=True)
+        return
+    if value == "open":
+        await bot.answer_callback_query(call.id)
+        await refresh_text(call, "<b>🛠 IMGY Admin Panel</b>\nManage invitations and authorized users.", admin_keyboard())
+    elif value == "invite":
+        token = create_invite()
+        link = f"https://t.me/{BOT_USERNAME}?start={token}" if BOT_USERNAME else "Bot username is unavailable; try again shortly."
+        await bot.answer_callback_query(call.id, "Invite link created")
+        await bot.send_message(
+            call.message.chat.id,
+            "<b>🔗 New invitation link</b>\n"
+            f"<a href=\"{esc(link)}\">Open invitation link</a>\n"
+            f"<code>{esc(link)}</code>\n\n"
+            f"• Uses: {INVITE_MAX_USES} accounts\n• Expires in: {INVITE_VALID_DAYS} days\n"
+            "Share this link with the people you want to authorize.",
+            disable_web_page_preview=True,
+        )
+    elif value == "users":
+        await bot.answer_callback_query(call.id)
+        await bot.send_message(call.message.chat.id, admin_users_text(), reply_markup=admin_keyboard())
+    elif value == "stats":
+        await bot.answer_callback_query(call.id)
+        await bot.send_message(call.message.chat.id, admin_stats_text(), reply_markup=admin_keyboard())
+    elif value == "revoke":
+        revoked = revoke_latest_invite()
+        await bot.answer_callback_query(call.id, "Latest link revoked" if revoked else "No active link found", show_alert=not revoked)
+    else:
+        await bot.answer_callback_query(call.id, "Unknown admin action")
 
 
 async def handle_proxy_callback(call, value):
@@ -1589,6 +1802,8 @@ async def on_callback(call):
         await handle_proxy_callback(call, value)
     elif action == "hist":
         await handle_history_callback(call, value)
+    elif action == "admin":
+        await handle_admin_callback(call, value)
     else:
         await bot.answer_callback_query(call.id)
 
@@ -1660,6 +1875,7 @@ async def start_health_server():
 async def main():
     global BOT_USERNAME
     state.setup()
+    init_access_db()
     state.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))
     bot.setup_middleware(UserStateMiddleware())
     health_runner = await start_health_server()
@@ -1668,13 +1884,17 @@ async def main():
         me = await bot.get_me()
         BOT_USERNAME = me.username or ""
         commands = [types.BotCommand(name, description) for name, description in COMMAND_MENU]
+        admin_commands = commands + [
+            types.BotCommand("admin", "Open administrator panel"),
+            types.BotCommand("proxy", "IP rotation panel"),
+        ]
         await bot.set_my_commands(commands)
-        await bot.set_my_commands(commands, scope=types.BotCommandScopeChat(ADMIN_ID))
+        await bot.set_my_commands(admin_commands, scope=types.BotCommandScopeChat(ADMIN_ID))
         proxies = len(state.pool.proxies())
         await bot.send_message(
             ADMIN_ID,
             f"🟢 <b>IMGY Bot is online.</b>\n🌐 {proxies} proxies loaded\n\n{panel_text()}",
-            reply_markup=panel_keyboard(),
+            reply_markup=panel_keyboard(is_admin=True),
         )
     except Exception:
         pass
